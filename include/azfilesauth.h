@@ -35,6 +35,14 @@ extern "C" {
 
 	int extern_smb_list_credential(bool is_json);
 
+	// Per-identity variants: a non-zero cache_uid uses krb5cc_<cache_uid>;
+	// 0 behaves exactly like the functions above.
+	int extern_smb_set_credential_oauth_token_for_uid(char* file_endpoint_uri,
+							char* auth_token,
+							unsigned int* credential_expires_in_seconds,
+							unsigned int cache_uid);
+	int extern_smb_list_credential_for_uid(bool is_json, unsigned int cache_uid);
+
 	const char* extern_smb_version();
 
 

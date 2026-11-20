@@ -63,9 +63,12 @@ def handle_shutdown(signum, frame):
 signal.signal(signal.SIGTERM, handle_shutdown)
 signal.signal(signal.SIGINT, handle_shutdown)
 
-def get_tickets():
+def get_tickets(cache_uid=0):
     try:
-        result = subprocess.run(["azfilesauthmanager", "list", "--json"],
+        cmd = ["azfilesauthmanager", "list", "--json"]
+        if cache_uid:
+            cmd += ["--cache-uid", str(cache_uid)]
+        result = subprocess.run(cmd,
                                 check=True, capture_output=True)
         result_raw = result.stdout.decode('utf-8')
         tickets = json.loads(result_raw)
@@ -116,7 +119,15 @@ def get_endpoint_from_principal(principal_string: str):
     log_error(f"Invalid principal string: {principal_string}")
     return ""
 
+def canonicalize_endpoint(endpoint: str) -> str:
+    """Map a private-endpoint mount source (<account>.privatelink.file.<suffix>)
+    to the canonical <account>.file.<suffix> host used in ticket principals."""
+    return endpoint.replace(".privatelink.file.", ".file.", 1)
+
 def get_mount_options():
+    """Map each Kerberos CIFS mount's (endpoint, cruid) to its managed-identity
+    username. Only managed-identity mounts set username=, so workload-identity
+    and direct-OAuth mounts are not renewed by this daemon."""
     result = subprocess.run(['mount', '-t', 'cifs'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     mount_output = result.stdout.decode('utf-8')
 
@@ -125,37 +136,47 @@ def get_mount_options():
         # Only consider CIFS mounts that explicitly use Kerberos auth
         if 'sec=krb5' not in line:
             continue
-        # Extract endpoint and username from this line
+        # Extract endpoint, username and cruid from this line
         m_ep = re.search(r'//([^/\s]+)', line)
         m_user = re.search(r'username=([^,\s)]+)', line)
+        m_cruid = re.search(r'cruid=(\d+)', line)
         if m_ep and m_user:
-            endpoint = m_ep.group(1)
+            endpoint = canonicalize_endpoint(m_ep.group(1))
             client_id = m_user.group(1)
-            id_map[endpoint] = client_id
+            cruid = int(m_cruid.group(1)) if m_cruid else 0
+            id_map[(endpoint, cruid)] = client_id
 
     return id_map
 
-def get_client_id(file_endpoint_uri):
-    id_map = None
+def get_cache_uids():
+    """Credential-cache uids to check: 0 (the legacy shared cache) plus the cruid
+    of every managed-identity mount, the only caches this daemon can renew."""
+    try:
+        return {0} | {cruid for _, cruid in get_mount_options()}
+    except Exception as e:
+        log_error(f"Error getting mount options {e}")
+        return {0}
+
+def get_client_id(file_endpoint_uri, cache_uid=0):
     try:
         id_map = get_mount_options()
-        return id_map.get(file_endpoint_uri)
+        return id_map.get((file_endpoint_uri, cache_uid))
     except Exception as e:
         log_error(f"Error getting mount options {e}")
 
     return
 
-def refresh_ticket(ticket):
+def refresh_ticket(ticket, cache_uid=0):
     try:
         endpoint = get_endpoint_from_principal(ticket['server'])
-        client_id = get_client_id(endpoint)
+        client_id = get_client_id(endpoint, cache_uid)
         # If the mount used username=root we treat this as system-assigned identity
         # and do not require a client_id. Otherwise we use client_id for user-assigned MI.
         if client_id is None:
-            log_error(f"Skipping refresh. Username not found for endpoint: {endpoint}")
+            log_error(f"Skipping refresh. No managed-identity mount for endpoint {endpoint} (cache_uid={cache_uid})")
             return
 
-        log_status(f"Refresh token for {endpoint} initiated (mount username={client_id})")
+        log_status(f"Refresh token for {endpoint} initiated (mount username={client_id}, cache_uid={cache_uid})")
 
         if client_id == "root":
             log_status(f"username=root for {endpoint}; using system-assigned managed identity")
@@ -166,7 +187,15 @@ def refresh_ticket(ticket):
 
         if oauth_token is None:
             raise Exception(f"Unable to obtain OAuth token for {endpoint}")
-        result = azfiles_set_oauth("https://" + endpoint, oauth_token)
+        # Refresh into the same cache the mount uses (krb5cc_<cache_uid>; 0 is the
+        # legacy shared cache), so long-lived identity mounts keep valid tickets.
+        # azfiles_set_oauth calls sys.exit on a native failure; catch the resulting
+        # SystemExit so one failed refresh cannot kill the whole daemon.
+        try:
+            result = azfiles_set_oauth("https://" + endpoint, oauth_token, cache_uid=cache_uid)
+        except SystemExit as e:
+            log_error(f"Refresh failed for {endpoint} (cache_uid={cache_uid}); azfiles_set_oauth exited with {e.code}")
+            return
         log_status(f"Ticket for {endpoint} refreshed")
     except Exception as e:
         log_error(f"Error refreshing ticket: {e}")
@@ -176,11 +205,12 @@ def start_daemon():
     log_status("AZ Files Refresh Daemon started.")
     init_new_user()
     while RUNNING:
-        tickets = get_tickets()
         log_status("Checking for expiring tickets...")
-        for ticket in tickets:
-            if is_expiring(ticket):
-                refresh_ticket(ticket)
+        for cache_uid in sorted(get_cache_uids()):
+            tickets = get_tickets(cache_uid)
+            for ticket in tickets:
+                if is_expiring(ticket):
+                    refresh_ticket(ticket, cache_uid)
         log_status("Done checking. Sleeping...")
         time.sleep(SLEEP_TIME)
     log_status("Daemon exited.")
