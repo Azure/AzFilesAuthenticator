@@ -379,6 +379,22 @@ sudo chmod 600 /etc/azfilesauth/config.yaml
 
 If `ENVIRONMENT` is omitted, Azure Identity uses the daemon's existing environment. If it is not a mapping or contains an invalid entry, token acquisition fails and the error is logged by the caller.
 
+### Configuration keys
+
+Recognized `KEY: value` entries in `/etc/azfilesauth/config.yaml` (unrecognized
+lines, including comments, are ignored):
+
+- **`KRB5_CC_NAME`** — Kerberos credential cache name, used as-is. With a
+  non-zero `--cache-uid`, `krb5cc_<cache-uid>` in the same directory is used
+  instead (requires an absolute `FILE` path). Defaults to
+  `FILE:/tmp/krb5cc_<uid>`.
+- **`USER_UID`** — uid the library runs as. Auto-populated (`azfilesuser`) on
+  first run. A `--cache-uid` other than `USER_UID` requires `USER_UID: 0`.
+- **`PASSWD_FILE`** — passwd file that gets an inert entry for each non-zero
+  `--cache-uid` without one, so `cifs.upcall` can resolve the uid. Defaults to
+  `/etc/passwd`; in a container, point it at the host's passwd (e.g.
+  `/host/etc/passwd`).
+
 ## Security Notes
 
 - All operations performed by the Azure Files Authentication Manager tool require root privileges to ensure secure handling of authentication credentials.
