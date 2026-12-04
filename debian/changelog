@@ -1,3 +1,16 @@
+azfilesauth (1.0-14) unstable; urgency=medium
+
+  * feat: per-identity Kerberos credential caches (krb5cc_<cache_uid>) so
+    multiple identities can mount the same storage account on one node.
+    azfilesauthmanager set/list accept --cache-uid; new
+    extern_smb_set_credential_oauth_token_for_uid and
+    extern_smb_list_credential_for_uid. Per-identity caches are owned by the
+    cache uid (0600) and get an inert passwd entry (new PASSWD_FILE key).
+  * azfilesrefresh renews managed-identity caches per (endpoint, cruid),
+    including private-endpoint mounts.
+
+ -- Roger Nhan <rogernhan@microsoft.com>  Mon, 30 Nov 2026 20:00:00 +0000
+
 azfilesauth (1.0-13) unstable; urgency=medium
 
   * Some fixes done
