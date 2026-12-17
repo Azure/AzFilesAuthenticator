@@ -811,6 +811,29 @@ class TestRefreshTicket(unittest.TestCase):
     def setUp(self):
         self.mod = _load_refresh()
 
+    def test_native_failure_does_not_stop_other_refreshes(self):
+        lib = _make_fake_lib()
+        lib.extern_smb_set_credential_oauth_token.side_effect = [-1, 0]
+        self.mod.azfiles_set_oauth = _load_manager(lib).azfiles_set_oauth
+        with mock.patch.object(self.mod, "get_client_id", return_value="root"), \
+             mock.patch.object(self.mod, "log_error") as error, \
+             mock.patch.object(self.mod, "log_status") as status:
+            for host in ("first.example", "second.example"):
+                self.mod.refresh_ticket({"server": f"cifs/{host}@REALM"})
+
+        self.assertEqual(lib.extern_smb_set_credential_oauth_token.call_count, 2)
+        error.assert_called_once()
+        self.assertIn("first.example", error.call_args[0][0])
+        status.assert_any_call("Ticket for second.example refreshed")
+        self.assertNotIn(mock.call("Ticket for first.example refreshed"), status.call_args_list)
+
+    def test_refresh_does_not_swallow_shutdown(self):
+        self.mod.azfiles_set_oauth.side_effect = SystemExit(0)
+        with mock.patch.object(self.mod, "get_client_id", return_value="root"), \
+             self.assertRaises(SystemExit) as shutdown:
+            self.mod.refresh_ticket({"server": "cifs/account.example@REALM"})
+        self.assertEqual(shutdown.exception.code, 0)
+
     @mock.patch("subprocess.run")
     def test_refresh_uses_system_mi_for_root_username(self, mock_run):
         mount_output = (
