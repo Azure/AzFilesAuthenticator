@@ -25,17 +25,26 @@ real credentials, or user caches. Each case uses a fresh `1777` directory under
 `/tmp/azf-ccache-st.XXXXXX`. Success removes the scratch tree; assertion failures
 retain it, including `selftest.log`. No accounts are created.
 
-The portable executable retains the helper matrix, normal set/clear flow,
-and refusal matrix. The root executable retains the other-owner cache case, distinct
-owner refusal matrix, normal flow, and 200 probabilistic creation races.
+The portable executable covers the helper matrix, normal set/clear flow,
+and refusal matrix. It also checks that repeated refreshes reclaim deleted records
+without growing the FILE cache, preserve other tickets and configuration, and leave
+the original file intact on a read, write or rename failure. It exercises the
+five-second lock timeout, a mode change during lock acquisition, long cache names,
+and recovery after a writer exits during staging, including a failed cleanup
+followed by an inode change. It also covers a second writer populating a new
+cache before the creator's first store. Separate processes exercise concurrent
+refresh and clear on an existing cache.
+
+The root executable retains the other-owner cache case, distinct owner refusal
+matrix, normal flow, and 200 probabilistic creation races.
 Root execution requires `AZF_SELFTEST_ROOT=1` and usable synthetic UIDs `4000123`
 (owner) and `4000124` (other user); otherwise it exits 77 (SKIP).
 
 ### Deterministic root-only cases
 
-GNU ld wrappers for `open`, `close`, `lstat`, `krb5_cc_get_principal`,
-`krb5_cc_initialize`, and `krb5_cc_store_cred` are enabled only around a single
-target-path `op_set`. Other calls forward to the real implementation; shared
+The root cases enable GNU ld wrappers for `open`, `close`, `lstat`,
+`krb5_cc_get_principal`, `krb5_cc_initialize`, and `krb5_cc_store_cred` only
+around a single target-path `op_set`. Other calls forward to the real implementation; shared
 libkrb5 internals are not interposed. The test retains real/saved UID 0 while
 running the operation with owner effective UID, temporarily using the other user's
 effective UID to create a file. It restores effective UID 0 afterward and does
@@ -90,12 +99,12 @@ deterministic cases and 200 creation races. Both exited zero.
 
 The Autotools build stopped at a libtoolize macro-directory conflict, so this
 run does not validate the Autotools or package build. The executables were
-instead built directly in a disposable source copy with the same libraries
-and linker wrappers:
+instead built directly in a disposable source copy. The commands below include
+the additional linker wrappers needed by the current portable cases:
 
 ```bash
 sed 's/@PACKAGE_VERSION@/1.0.12/g' include/azfilesauthversion.h.in > include/azfilesauthversion.h
-wraps='-Wl,--wrap=open,--wrap=close,--wrap=lstat,--wrap=krb5_cc_get_principal,--wrap=krb5_cc_initialize,--wrap=krb5_cc_store_cred'
+wraps='-Wl,--wrap=open,--wrap=close,--wrap=lstat,--wrap=flock,--wrap=rename,--wrap=krb5_cc_get_principal,--wrap=krb5_cc_initialize,--wrap=krb5_cc_store_cred,--wrap=krb5_cc_next_cred'
 g++ -std=c++17 -O2 -g -Iinclude test/native/ccache_owner_check_selftest.cpp \
     -o test/native/ccache_selftest -lcurl -lkrb5 -lyaml "$wraps"
 g++ -std=c++17 -O2 -g -DCCACHE_SELFTEST_ROOT -Iinclude \
@@ -202,6 +211,8 @@ Classes: `TestGetEndpointFromPrincipal` and `TestGetMountOptions`
 
 Class: `TestRefreshTicket`
 
+- `test_native_failure_does_not_stop_other_refreshes`: logs a failed update and continues with the next endpoint.
+- `test_refresh_does_not_swallow_shutdown`: preserves a shutdown during a credential update.
 - `test_refresh_uses_system_mi_for_root_username`: uses system-assigned managed identity for a root mount.
 - `test_refresh_uses_user_mi_for_client_id_username`: uses the mount username as the user-assigned client ID.
 

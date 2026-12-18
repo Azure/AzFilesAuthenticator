@@ -283,6 +283,7 @@ The `azfilesrefresh` daemon is a background service that automatically monitors 
 
 ### Features
 - **Automatic Monitoring & Refresh:** Checks ticket expiration every minute and proactively refreshes tickets 5 minutes before they expire.
+- **Refresh failures:** If a credential update fails, the daemon logs the affected endpoint and continues with the other tickets. It retries eligible tickets on the next pass. The CLI still returns a nonzero exit status on failure.
 - **Managed Identity Support:** Automatically detects if a mount was created using a Managed Identity (System or User Assigned) and refreshes the token accordingly.
     - **System Assigned Managed Identity:** If the mount was created using the system-assigned identity, the daemon will automatically fetch a new token from IMDS and update the Kerberos ticket.
     - **User Assigned Managed Identity:** If the mount was created using a user-assigned identity (via `--imds-client-id`), the daemon will use the associated Client ID to fetch the correct token and update the ticket.
@@ -650,7 +651,13 @@ To build and install the library from source, follow these steps:
 
     If the `KRB5_CC_NAME` variable is not specified, the tool will default to `/tmp/krb5cc_<uid>`, where `<uid>` is the user ID of the `azfilesuser` (or the user specified in `USER_UID`).
 
-    A FILE cache is used only if it is a regular file owned by that user with mode `0600`. Put a custom cache in `/tmp` or in a directory that only root or that user can write to. `DIR:` caches are not checked.
+    A FILE cache is used only if it is a regular file owned by that user with mode `0600`. Put a custom cache in `/tmp` or in a directory writable by that user but not by untrusted users. `DIR:` caches are not checked.
+
+    When `set` refreshes an existing FILE cache, it writes a replacement alongside the cache and atomically renames it into place. This reclaims space from deleted tickets and preserves other endpoints' tickets and Kerberos configuration. Readers see the old or new file, not a partially written refresh. In containers, share the writable **parent directory**, not just the cache file.
+
+    Applications using this version of the library can call `set` and `clear` from separate processes on the same existing FILE cache. If the writer lock remains busy for five seconds, the operation reports a timeout without updating the cache. The lock is advisory: do not write to that cache concurrently with other tools or older library versions.
+
+    Refresh uses a private directory named `.azfilesauth-<uid>-<hash>` beside the cache. Its name is stable across replacements, so the next refresh can recover interrupted work without listing the parent directory. If the directory has unexpected ownership, permissions or contents, the refresh fails and leaves the live cache unchanged.
 
     If the configuration file does not exist, the library will create it for you. If the credential cache file already exists with a different default client principal, you will need to use a different file. Any issues will be logged in `/var/log/syslog` (or `/var/log/messages` on RHEL/CentOS/Azure Linux), and you can take appropriate action based on the logged errors.
 

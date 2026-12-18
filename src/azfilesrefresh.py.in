@@ -166,7 +166,14 @@ def refresh_ticket(ticket):
 
         if oauth_token is None:
             raise Exception(f"Unable to obtain OAuth token for {endpoint}")
-        result = azfiles_set_oauth("https://" + endpoint, oauth_token)
+        try:
+            azfiles_set_oauth("https://" + endpoint, oauth_token)
+        except SystemExit as exc:
+            # The CLI wrapper exits on native errors. Do not intercept shutdown.
+            if not RUNNING or exc.code != 1:
+                raise
+            log_error(f"Error refreshing ticket for {endpoint}: credential update failed")
+            return
         log_status(f"Ticket for {endpoint} refreshed")
     except Exception as e:
         log_error(f"Error refreshing ticket: {e}")

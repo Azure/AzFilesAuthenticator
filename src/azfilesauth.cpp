@@ -1,8 +1,12 @@
 #include <stdexcept>
 #include <curl/curl.h>
 #include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <iostream>
+#include <memory>
 #include <ctime>
 #include <krb5.h>
 #include <yaml.h>
@@ -15,6 +19,7 @@
 #include <cstdio>
 #include <cctype>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <fcntl.h>
 
@@ -245,6 +250,10 @@ static std::string default_ccache_name(uid_t uid) {
     return std::string("FILE:") + g_ccache_dir + "/krb5cc_" + std::to_string(uid);
 }
 
+static bool is_private_cache_file(const struct stat& st, uid_t uid) {
+    return S_ISREG(st.st_mode) && st.st_uid == uid && (st.st_mode & 07777) == 0600;
+}
+
 // Validate an existing FILE credential cache before use. Only a regular file
 // owned by uid with mode 0600 is accepted; checked with lstat only, the file
 // is never opened. Non-FILE cache types are not checked. Returns 0 and sets
@@ -276,7 +285,7 @@ static int check_ccache_file(const std::string& ccname, uid_t uid, bool* exists)
         return -1;
     }
 
-    if (S_ISREG(st.st_mode) && st.st_uid == uid && (st.st_mode & 07777) == 0600) {
+    if (is_private_cache_file(st, uid)) {
         *exists = true;
         return 0;
     }
@@ -311,6 +320,265 @@ static int create_ccache_file(const std::string& ccname) {
         return -1;
     }
     return 0;
+}
+
+static void cache_writer_error(const char* operation, const std::string& path) {
+    int err = errno;
+    syslog(LOG_ERR, "Failed to %s %s: %s", operation, path.c_str(), strerror(err));
+    std::fprintf(stderr, "azfilesauth: failed to %s %s: %s\n", operation, path.c_str(), strerror(err));
+}
+
+namespace {
+enum class LockResult { Locked, Absent, Error };
+
+class CacheWriterLock {
+    int fd = -1;
+
+public:
+    CacheWriterLock() = default;
+    CacheWriterLock(const CacheWriterLock&) = delete;
+    CacheWriterLock& operator=(const CacheWriterLock&) = delete;
+    ~CacheWriterLock() { release(); }
+
+    void release() {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+
+    LockResult acquire(const std::string& path, uid_t uid);
+};
+
+static bool validate_writer_file(const struct stat& file, const std::string& path, uid_t uid) {
+    if (is_private_cache_file(file, uid)) return true;
+    syslog(LOG_ERR, "Refusing to lock credential cache %s: owner_uid=%u (expected %u) mode=%04o (expected 0600)",
+           path.c_str(), static_cast<unsigned>(file.st_uid), static_cast<unsigned>(uid),
+           static_cast<unsigned>(file.st_mode & 07777));
+    std::fprintf(stderr, "azfilesauth: refusing to use credential cache %s: unexpected type, owner, or mode\n",
+                 path.c_str());
+    return false;
+}
+
+LockResult CacheWriterLock::acquire(const std::string& path, uid_t uid) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    struct stat file = {};
+    release();
+    while (Clock::now() < deadline) {
+        if (fd < 0) {
+            fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) {
+                if (errno == ENOENT) return LockResult::Absent;
+                cache_writer_error("open credential cache for locking", path);
+                return LockResult::Error;
+            }
+            if (fstat(fd, &file) != 0) {
+                cache_writer_error("inspect credential cache for locking", path);
+                return LockResult::Error;
+            }
+            if (!validate_writer_file(file, path, uid)) return LockResult::Error;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            if (errno == EINTR) continue;
+            if (errno != EWOULDBLOCK) {
+                cache_writer_error("lock credential cache", path);
+                return LockResult::Error;
+            }
+            usleep(10 * 1000);
+            continue;
+        }
+
+        // A writer may have replaced the inode while we waited. Retry on the
+        // new file without restarting the timeout.
+        struct stat path_st;
+        if (fstatat(AT_FDCWD, path.c_str(), &path_st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) return LockResult::Absent;
+            cache_writer_error("verify credential cache after locking", path);
+            return LockResult::Error;
+        }
+        if (path_st.st_dev == file.st_dev && path_st.st_ino == file.st_ino)
+            return validate_writer_file(path_st, path, uid) ? LockResult::Locked : LockResult::Error;
+        release();
+    }
+    errno = ETIMEDOUT;
+    cache_writer_error("lock credential cache", path);
+    return LockResult::Error;
+}
+} // namespace
+
+// Another writer may have populated a newly initialized cache before we
+// acquired its lock. Only an empty cache can take the direct first store.
+static krb5_error_code get_populated_principal(krb5_context ctx, krb5_ccache cache,
+                                               krb5_principal* principal) {
+    *principal = nullptr;
+    krb5_cc_cursor cursor = nullptr;
+    krb5_error_code rc = krb5_cc_start_seq_get(ctx, cache, &cursor);
+    if (rc) return rc;
+    krb5_creds cred = {};
+    rc = krb5_cc_next_cred(ctx, cache, &cursor, &cred);
+    if (!rc) krb5_free_cred_contents(ctx, &cred);
+    krb5_error_code end_rc = krb5_cc_end_seq_get(ctx, cache, &cursor);
+    if (rc && rc != KRB5_CC_END) return rc;
+    if (end_rc || rc == KRB5_CC_END) return end_rc;
+    return krb5_cc_get_principal(ctx, cache, principal);
+}
+
+static bool is_replaced_credential(krb5_context ctx, const krb5_creds& cred,
+                                   krb5_const_principal endpoint, krb5_creds** incoming) {
+    // Match the requested endpoint as clear does (KRB5_TC_MATCH_SRV_NAMEONLY).
+    if (endpoint && krb5_principal_compare_any_realm(ctx, cred.server, endpoint)) return true;
+    if (krb5_is_config_principal(ctx, cred.server)) return false;
+
+    for (size_t i = 0; incoming[i]; ++i) {
+        if (krb5_principal_compare(ctx, cred.client, incoming[i]->client) &&
+            krb5_principal_compare(ctx, cred.server, incoming[i]->server))
+            return true;
+    }
+    return false;
+}
+
+// Removing a ticket from a FILE cache leaves its record on disk. Skip it
+// during the copy instead, retaining configuration and unrelated tickets.
+static krb5_error_code copy_retained_credentials(krb5_context ctx, krb5_ccache live,
+                                                 krb5_ccache staged, krb5_const_principal endpoint,
+                                                 krb5_creds** incoming) {
+    krb5_cc_cursor cursor = nullptr;
+    krb5_error_code rc = krb5_cc_start_seq_get(ctx, live, &cursor);
+    if (rc) return rc;
+
+    while (!rc) {
+        krb5_creds cred = {};
+        rc = krb5_cc_next_cred(ctx, live, &cursor, &cred);
+        if (rc == KRB5_CC_END) {
+            rc = 0;
+            break;
+        }
+        if (rc) break;
+
+        if (!is_replaced_credential(ctx, cred, endpoint, incoming))
+            rc = krb5_cc_store_cred(ctx, staged, &cred);
+        krb5_free_cred_contents(ctx, &cred);
+    }
+    krb5_error_code end_rc = krb5_cc_end_seq_get(ctx, live, &cursor);
+    return rc ? rc : end_rc;
+}
+
+// Use a stable, bounded directory name across processes and inode replacements.
+// FNV-1a only indexes the directory; the file inside retains the exact cache name.
+static std::string staging_directory(const std::string& live_path, uid_t uid) {
+    const size_t base = live_path.rfind('/') + 1;
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = base; i < live_path.size(); ++i) {
+        hash ^= static_cast<unsigned char>(live_path[i]);
+        hash *= 1099511628211ULL;
+    }
+    return live_path.substr(0, base) + ".azfilesauth-" + std::to_string(uid) + "-" + std::to_string(hash);
+}
+
+// The live cache lock serializes recovery. Never reuse an unverified directory
+// or remove files that are not the expected private staging file.
+static bool prepare_staging_directory(const std::string& dir, const std::string& basename, uid_t uid) {
+    if (mkdir(dir.c_str(), 0700) == 0) return true;
+    if (errno != EEXIST) {
+        cache_writer_error("create staging directory", dir);
+        return false;
+    }
+    int fd = open(dir.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        cache_writer_error("open staging directory", dir);
+        return false;
+    }
+    std::unique_ptr<DIR, int (*)(DIR*)> stage(fdopendir(fd), closedir);
+    if (!stage) {
+        cache_writer_error("inspect staging directory", dir);
+        close(fd);
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        cache_writer_error("inspect staging directory", dir);
+        return false;
+    }
+    if (st.st_uid != uid || (st.st_mode & 0777) != 0700) {
+        syslog(LOG_ERR, "Refusing staging directory %s: unexpected owner or mode", dir.c_str());
+        return false;
+    }
+
+    errno = 0;
+    while (const dirent* child = readdir(stage.get())) {
+        if (strcmp(child->d_name, ".") && strcmp(child->d_name, "..") && basename != child->d_name) {
+            syslog(LOG_ERR, "Refusing staging directory %s: unexpected contents", dir.c_str());
+            return false;
+        }
+    }
+    if (errno) {
+        cache_writer_error("read staging directory", dir);
+        return false;
+    }
+    if (fstatat(fd, basename.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return true;
+        cache_writer_error("inspect staging file in", dir);
+        return false;
+    }
+    if (!is_private_cache_file(st, uid) || st.st_nlink != 1) {
+        syslog(LOG_ERR, "Refusing unexpected staging file in %s", dir.c_str());
+        return false;
+    }
+    if (unlinkat(fd, basename.c_str(), 0) != 0) {
+        cache_writer_error("remove abandoned staging file in", dir);
+        return false;
+    }
+    return true;
+}
+
+// Stage beside the cache so rename publishes the complete refresh atomically.
+static bool rewrite_file_cache(krb5_context ctx, krb5_ccache live, krb5_principal primary,
+                               const std::string& file_endpoint_uri, krb5_creds** incoming, uid_t uid) {
+    const std::string live_path = krb5_cc_get_name(ctx, live);
+    const std::string basename = live_path.substr(live_path.rfind('/') + 1);
+    const std::string dir = staging_directory(live_path, uid);
+    if (!prepare_staging_directory(dir, basename, uid)) return false;
+
+    const std::string path = dir + "/" + basename;
+    const std::string name = "FILE:" + path;
+    krb5_ccache staged = nullptr;
+    krb5_principal endpoint = nullptr;
+    CacheWriterLock replacement;
+    bool published = false;
+
+    krb5_error_code rc = krb5_cc_resolve(ctx, name.c_str(), &staged);
+    if (!rc) rc = krb5_cc_initialize(ctx, staged, primary);
+    if (!rc && file_endpoint_uri.compare(0, 8, "https://") == 0) {
+        const std::string service = "cifs/" + file_endpoint_uri.substr(8);
+        rc = krb5_parse_name_flags(ctx, service.c_str(), KRB5_PRINCIPAL_PARSE_NO_REALM, &endpoint);
+    }
+    if (!rc) rc = copy_retained_credentials(ctx, live, staged, endpoint, incoming);
+    if (endpoint) krb5_free_principal(ctx, endpoint);
+    for (size_t i = 0; !rc && incoming[i]; ++i)
+        rc = krb5_cc_store_cred(ctx, staged, incoming[i]);
+    if (staged) {
+        krb5_error_code close_rc = krb5_cc_close(ctx, staged);
+        if (!rc) rc = close_rc;
+    }
+    if (rc) {
+        const char* message = krb5_get_error_message(ctx, rc);
+        syslog(LOG_ERR, "Failed to build replacement cache %s: %s", path.c_str(), message);
+        krb5_free_error_message(ctx, message);
+    } else {
+        // Hold both inodes until cleanup so the next writer cannot reuse the
+        // staging directory between rename and rmdir.
+        LockResult locked = replacement.acquire(path, uid);
+        if (locked == LockResult::Absent) {
+            syslog(LOG_ERR, "Staging cache disappeared: %s", path.c_str());
+        } else if (locked == LockResult::Locked) {
+            published = rename(path.c_str(), live_path.c_str()) == 0;
+            if (!published) cache_writer_error("publish replacement cache", path);
+        }
+    }
+    if (!published && unlink(path.c_str()) != 0 && errno != ENOENT)
+        cache_writer_error("clean up staging cache", path);
+    if (rmdir(dir.c_str()) != 0 && errno != ENOENT)
+        cache_writer_error("remove staging directory", dir);
+    return published;
 }
 
 // Check if a file exists
@@ -650,13 +918,16 @@ int smb_insert_credential(const std::string& file_endpoint_uri, const char* krb_
     krb5_auth_context auth_context = NULL;
     krb5_data encoded_krbcred;
     krb5_creds **decoded_cred = NULL, *creds;
-    krb5_ccache cache;
-    krb5_principal existing_principal;
+    krb5_ccache cache = nullptr;
+    krb5_principal existing_principal = nullptr;
     std::string krb5_cc_name_str;
     std::string krb5_cc_name_construct;
     const char* cache_name;
     const char* KRB5_CC_NAME;
     bool cache_exists = false;
+    bool is_file_cache = false;
+    CacheWriterLock writer;
+    int result = 1;
 
     // Use read_config_value to get the value of KRB5_CC_NAME
     krb5_cc_name_str = read_config_value("KRB5_CC_NAME");
@@ -712,36 +983,55 @@ int smb_insert_credential(const std::string& file_endpoint_uri, const char* krb_
         goto out;
     }
 
-    // An absent FILE cache is not read; create it exclusively before initializing.
-    ret = cache_exists ? krb5_cc_get_principal(context, cache, &existing_principal)
-                       : static_cast<krb5_error_code>(KRB5_FCC_NOFILE);
-    if (ret == 0) {
-        if (!krb5_principal_compare(context, existing_principal, decoded_cred[0]->client)) {
-            syslog(LOG_ERR, "Credential cache already contains a different client principal: %s", existing_principal->data->data);
-            krb5_free_principal(context, existing_principal);
-            goto out;
-        } else {
-            syslog(LOG_INFO, "Credential cache contains the expected client principal: %s", existing_principal->data->data);
-        }
-        krb5_free_principal(context, existing_principal);
-    } else if (ret == KRB5_FCC_NOFILE) {
+    is_file_cache = (strcmp(krb5_cc_get_type(context, cache), "FILE") == 0);
+    if (is_file_cache && cache_exists) {
+        LockResult locked = writer.acquire(krb5_cc_get_name(context, cache), user_uid);
+        if (locked == LockResult::Error) goto out;
+        cache_exists = locked == LockResult::Locked;
+    }
+
+    if (cache_exists)
+        ret = krb5_cc_get_principal(context, cache, &existing_principal);
+
+    // A cache can disappear between validation and principal lookup.
+    if (!cache_exists || ret == KRB5_FCC_NOFILE) {
+        writer.release();
         syslog(LOG_INFO, "No credential cache file found at %s", KRB5_CC_NAME);
         syslog(LOG_INFO, "Creating new credential cache file");
         if (create_ccache_file(krb5_cc_name_construct) != 0) {
             goto out;
         }
         // Initialize the credential cache with the client principal
-        int ret2 = krb5_cc_initialize(context, cache, decoded_cred[0]->client);
-        if (ret2) {
-            syslog(LOG_ERR, "Failed to initialize credential cache: %s", krb5_get_error_message(context, ret2));
+        ret = krb5_cc_initialize(context, cache, decoded_cred[0]->client);
+        if (ret) {
+            syslog(LOG_ERR, "Failed to initialize credential cache: %s", krb5_get_error_message(context, ret));
             goto out;
         }
-    } else {
+        if (is_file_cache) {
+            LockResult locked = writer.acquire(krb5_cc_get_name(context, cache), user_uid);
+            if (locked == LockResult::Absent) syslog(LOG_ERR, "No credential cache at %s", KRB5_CC_NAME);
+            if (locked != LockResult::Locked) goto out;
+            ret = get_populated_principal(context, cache, &existing_principal);
+        }
+    }
+    if (ret) {
         syslog(LOG_ERR, "Failed to get principal from credential cache: %s", krb5_get_error_message(context, ret));
         goto out;
     }
+    if (existing_principal) {
+        if (!krb5_principal_compare(context, existing_principal, decoded_cred[0]->client)) {
+            syslog(LOG_ERR, "Credential cache already contains a different client principal: %s", existing_principal->data->data);
+            goto out;
+        }
+        syslog(LOG_INFO, "Credential cache contains the expected client principal: %s", existing_principal->data->data);
+        if (is_file_cache) {
+            result = rewrite_file_cache(context, cache, existing_principal, file_endpoint_uri,
+                                        decoded_cred, user_uid) ? 0 : 1;
+            goto out;
+        }
+    }
 
-    // Print the current credential cache location
+    // Only the first store into an empty FILE cache and non-FILE backends write directly.
     cache_name = krb5_cc_get_name(context, cache);
     if (cache_name) {
         syslog(LOG_INFO, "Current credential cache location: %s", cache_name);
@@ -750,8 +1040,8 @@ int smb_insert_credential(const std::string& file_endpoint_uri, const char* krb_
         goto out;
     }
 
-    //clear credentials from cache before inserting new one for same file uri
-    smb_clear_credential(file_endpoint_uri, user_uid);
+    if (!is_file_cache)
+        smb_clear_credential(file_endpoint_uri, user_uid);
     // Process the decoded credentials
     for (int i = 0; decoded_cred[i] != NULL; i++) {
         syslog(LOG_INFO, "Ticket %d:", i);
@@ -772,33 +1062,17 @@ int smb_insert_credential(const std::string& file_endpoint_uri, const char* krb_
         syslog(LOG_INFO, "Successfully stored credentials in cache.");
     }
 
-    krb5_auth_con_free(context, auth_context);
-    for (int i = 0; decoded_cred[i] != NULL; i++) {
-        krb5_free_cred_contents(context, decoded_cred[i]);
-        krb5_free_creds(context, decoded_cred[i]);
-    }
-
-    free(decoded_cred);
-    if (context) krb5_free_context(context);
-
-    return 0;
+    result = 0;
 
     out:
-    printf("Error inserting credential, check /var/log/syslog for more information.\n");
-    if (auth_context) {
-        krb5_auth_con_free(context, auth_context);
-    }
-    if (decoded_cred != NULL) {
-        for (int i = 0; decoded_cred[i] != NULL; i++) {
-            krb5_free_cred_contents(context, decoded_cred[i]);
-            krb5_free_creds(context, decoded_cred[i]);
-        }
-        free(decoded_cred);
-    }
-    if (context) {
-        krb5_free_context(context);
-    }
-    return 1;
+    if (result != 0)
+        printf("Error inserting credential, check /var/log/syslog for more information.\n");
+    if (existing_principal) krb5_free_principal(context, existing_principal);
+    if (cache) krb5_cc_close(context, cache);
+    if (auth_context) krb5_auth_con_free(context, auth_context);
+    if (decoded_cred) krb5_free_tgt_creds(context, decoded_cred);
+    if (context) krb5_free_context(context);
+    return result;
 }
 
 int smb_set_credential_oauth_token(const std::string& file_endpoint_uri,
@@ -908,6 +1182,8 @@ int smb_clear_credential(const std::string& file_endpoint_uri, uid_t user_uid) {
     std::string realm;
     std::string service_principal;
     bool cache_exists = false;
+    CacheWriterLock writer;
+    int result = -1;
 
     std::string endpoint_uri_str(file_endpoint_uri);
     if (endpoint_uri_str.substr(0, 8) == "https://") {
@@ -963,6 +1239,12 @@ int smb_clear_credential(const std::string& file_endpoint_uri, uid_t user_uid) {
         syslog(LOG_ERR, "krb5_cc_resolve() failed: %s", krb5_get_error_message(context, krb_rc));
         goto out;
     }
+    if (strcmp(krb5_cc_get_type(context, ccache), "FILE") == 0) {
+        LockResult locked = writer.acquire(krb5_cc_get_name(context, ccache), user_uid);
+        if (locked == LockResult::Absent) syslog(LOG_ERR, "No credential cache at %s", KRB5_CC_NAME);
+        if (locked != LockResult::Locked) goto out;
+    }
+
    // Get the principal from the credential cache
    krb_rc = krb5_cc_get_principal(context, ccache, &cache_principal);
    if (krb_rc) {
@@ -1000,12 +1282,12 @@ int smb_clear_credential(const std::string& file_endpoint_uri, uid_t user_uid) {
 
     syslog(LOG_INFO, "Removed creds for service principal: %s", parse_principal_into_string(principal).c_str());
 
-    closelog();
-    return 0;
+    result = 0;
 
     out:
-    printf("Error clearing credential, check /var/log/syslog for more information.\n");
-
+    if (result != 0)
+        printf("Error clearing credential, check /var/log/syslog for more information.\n");
+    if (ccache) krb5_cc_close(context, ccache);
     if(cache_principal) {
         krb5_free_principal(context, cache_principal);
     }
@@ -1016,7 +1298,7 @@ int smb_clear_credential(const std::string& file_endpoint_uri, uid_t user_uid) {
         krb5_free_context(context);
     }
     closelog();
-    return -1;
+    return result;
 }
 
 // List the credentials in the credential cache from KRB5_CC_NAME

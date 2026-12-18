@@ -58,14 +58,23 @@ struct Boundary {
     mode_t create_mode = 0;
 };
 static Boundary* g_boundary = nullptr;
+static int g_fail_store_at = 0;
+static int g_fail_read_at = 0;
+static bool g_fail_rename = false;
+static bool g_change_mode_on_lock = false;
+static bool g_exit_after_store = false;
+static void (*g_after_initialize)() = nullptr;
 
 extern "C" {
 int __real_open(const char*, int, ...);
 int __real_close(int);
 int __real_lstat(const char*, struct stat*);
+int __real_flock(int, int);
+int __real_rename(const char*, const char*);
 krb5_error_code __real_krb5_cc_get_principal(krb5_context, krb5_ccache, krb5_principal*);
 krb5_error_code __real_krb5_cc_initialize(krb5_context, krb5_ccache, krb5_principal);
 krb5_error_code __real_krb5_cc_store_cred(krb5_context, krb5_ccache, krb5_creds*);
+krb5_error_code __real_krb5_cc_next_cred(krb5_context, krb5_ccache, krb5_cc_cursor*, krb5_creds*);
 }
 
 static void effective_uid(uid_t uid) {
@@ -89,6 +98,22 @@ extern "C" int __wrap_lstat(const char* path, struct stat* st) {
     }
     errno = error;
     return rc;
+}
+
+extern "C" int __wrap_flock(int fd, int operation) {
+    int rc = __real_flock(fd, operation);
+    if (rc == 0 && g_change_mode_on_lock) {
+        g_change_mode_on_lock = false;
+        CHECK(fchmod(fd, 0644) == 0);
+    }
+    return rc;
+}
+
+extern "C" int __wrap_rename(const char* from, const char* to) {
+    if (!g_fail_rename) return __real_rename(from, to);
+    g_fail_rename = false;
+    errno = EIO;
+    return -1;
 }
 
 extern "C" int __wrap_open(const char* path, int flags, ...) {
@@ -178,13 +203,24 @@ extern "C" krb5_error_code __wrap_krb5_cc_initialize(
             st.st_uid == kOwnerUid && (st.st_mode & 07777) == 0600 &&
             st.st_size == 0;
     }
-    return __real_krb5_cc_initialize(ctx, cc, principal);
+    krb5_error_code rc = __real_krb5_cc_initialize(ctx, cc, principal);
+    if (!rc && g_after_initialize) g_after_initialize();
+    return rc;
 }
 
 extern "C" krb5_error_code __wrap_krb5_cc_store_cred(
         krb5_context ctx, krb5_ccache cc, krb5_creds* cred) {
+    if (g_fail_store_at > 0 && --g_fail_store_at == 0) return KRB5_CC_IO;
     if (target_cache(ctx, cc)) g_boundary->stores++;
-    return __real_krb5_cc_store_cred(ctx, cc, cred);
+    krb5_error_code rc = __real_krb5_cc_store_cred(ctx, cc, cred);
+    if (!rc && g_exit_after_store) _exit(73);
+    return rc;
+}
+
+extern "C" krb5_error_code __wrap_krb5_cc_next_cred(
+        krb5_context ctx, krb5_ccache cc, krb5_cc_cursor* cursor, krb5_creds* cred) {
+    if (g_fail_read_at > 0 && --g_fail_read_at == 0) return KRB5_CC_IO;
+    return __real_krb5_cc_next_cred(ctx, cc, cursor, cred);
 }
 
 // ---- small helpers ----
@@ -444,7 +480,7 @@ static bool chown_as_root(const std::string& path, uid_t uid) {
 
 // ---- cases for any user ----
 
-// set creates a private cache and a second set appends to it; clear works on
+// set creates a private cache and a second set replaces it; clear works on
 // it and cannot be used on an absent cache.
 static void normal_flow(uid_t owner) {
     new_case("normal");
@@ -464,7 +500,7 @@ static void normal_flow(uid_t owner) {
                   &out, &err) == 0);
     Snap second = snap(path);
     CHECK(trusted(second, owner));
-    CHECK(second.ino == first.ino);
+    CHECK(second.ino != first.ino);
     CHECK(count(second.data, k1) >= 1 && count(second.data, k2) >= 1);
 
     CHECK(capture([&] { return as(owner, [&] { return op_clear(owner, kHost); }); }, &out, &err) == 0);
@@ -556,7 +592,7 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
     std::string k1 = key32("CUSTOM-ONE"), k2 = key32("CUSTOM-TWO"), k3 = key32("CUSTOM-THREE"), k4 = key32("CUSTOM-FOUR");
     auto clear = [&] { return extern_smb_clear_credential(const_cast<char*>(uri.c_str())); };
 
-    // set creates the configured cache (owned by uid, 0600), not the default one, and a second set reuses it.
+    // set creates the configured cache (owned by uid, 0600), and a second set replaces it at the same path.
     CHECK(capture([&] { return as(uid, [&] { return op_set(uid, kHost, k1); }); }, &out, &err) == 0);
     Snap first = snap(path);
     CHECK(trusted(first, uid) && count(first.data, k1) >= 1);
@@ -564,7 +600,7 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
     CHECK(err.find("refusing") == std::string::npos);
     CHECK(capture([&] { return as(uid, [&] { return op_set(uid, host2, k2); }); }, &out, &err) == 0);
     Snap second = snap(path);
-    CHECK(trusted(second, uid) && second.ino == first.ino);
+    CHECK(trusted(second, uid) && second.ino != first.ino);
     CHECK(count(second.data, k1) >= 1 && count(second.data, k2) >= 1);
 
     // list shows both endpoints; clear removes one and restores the effective UID.
@@ -587,7 +623,7 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
     CHECK(trusted(pre, uid));
     CHECK(capture([&] { return as(uid, [&] { return op_set(uid, kHost, k3); }); }, &out, &err) == 0);
     Snap after = snap(path);
-    CHECK(trusted(after, uid) && after.ino == pre.ino && count(after.data, k3) >= 1);
+    CHECK(trusted(after, uid) && after.ino != pre.ino && count(after.data, k3) >= 1);
 
     // A 0644 cache is refused for set and clear and left unchanged; it works again at 0600.
     CHECK(chmod(path.c_str(), 0644) == 0);
@@ -607,6 +643,240 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
 }
 
 #ifndef CCACHE_SELFTEST_ROOT
+static int count_entries(const std::string& dir) {
+    DIR* dp = opendir(dir.c_str());
+    if (!dp) return -1;
+    int n = 0;
+    while (struct dirent* e = readdir(dp)) {
+        if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+static void bounded_refresh() {
+    std::string dir = new_case("bounded-refresh");
+    uid_t uid = geteuid();
+    const std::string path = cache_path(uid), other = "other.example";
+    std::string out, err;
+    CHECK(write_cache_direct(path, other, key32("keep")));
+    CHECK(op_set(uid, kHost, key32("old")) == 0);
+
+    krb5_context ctx = nullptr;
+    krb5_ccache cc = nullptr;
+    CHECK(krb5_init_context(&ctx) == 0);
+    CHECK(krb5_cc_resolve(ctx, ("FILE:" + path).c_str(), &cc) == 0);
+    krb5_data config = {};
+    char value[] = "preserved";
+    config.data = value;
+    config.length = sizeof(value) - 1;
+    CHECK(krb5_cc_set_config(ctx, cc, nullptr, "sentinel", &config) == 0);
+    const off_t clean_size = snap(path).size;
+
+    // Reproduce the old remove-and-append cycle before the first refresh.
+    krb5_creds match = {}, old = {};
+    CHECK(krb5_cc_get_principal(ctx, cc, &match.client) == 0);
+    CHECK(krb5_build_principal(ctx, &match.server, strlen(kRealm), kRealm, "cifs", kHost, nullptr) == 0);
+    CHECK(krb5_cc_retrieve_cred(ctx, cc, 0, &match, &old) == 0);
+    for (int i = 0; i < 10; ++i) {
+        CHECK(krb5_cc_remove_cred(ctx, cc, 0, &match) == 0);
+        CHECK(krb5_cc_store_cred(ctx, cc, &old) == 0);
+    }
+    krb5_free_cred_contents(ctx, &old);
+
+    CHECK(snap(path).size > clean_size);
+    for (int i = 1; i <= 100; ++i) {
+        CHECK(op_set(uid, kHost, key32(std::to_string(i))) == 0);
+        CHECK(snap(path).size == clean_size);
+    }
+    Snap refreshed = snap(path);
+    CHECK(trusted(refreshed, uid));
+    krb5_creds latest = {};
+    CHECK(krb5_cc_retrieve_cred(ctx, cc, 0, &match, &latest) == 0);
+    std::string expected = key32("100");
+    CHECK(latest.keyblock.length == expected.size() &&
+          memcmp(latest.keyblock.contents, expected.data(), expected.size()) == 0);
+    krb5_free_cred_contents(ctx, &latest);
+    krb5_free_cred_contents(ctx, &match);
+    capture([&] { smb_list_credential(true, uid); return 0; }, &out, &err);
+    CHECK(count(out, kHost) == 1 && count(out, other) == 1);
+    CHECK(count(refreshed.data, key32("keep")) > 0);
+    krb5_data result = {};
+    CHECK(krb5_cc_get_config(ctx, cc, nullptr, "sentinel", &result) == 0);
+    CHECK(result.length == config.length && memcmp(result.data, value, config.length) == 0);
+    krb5_free_data_contents(ctx, &result);
+    krb5_cc_close(ctx, cc);
+    krb5_free_context(ctx);
+
+    // Fail while copying a retained record, then while storing the new ticket.
+    for (int store : {1, 3}) {
+        g_fail_store_at = store;
+        CHECK(capture([&] { return op_set(uid, kHost, key32("failed")); }, &out, &err) != 0);
+        CHECK(g_fail_store_at == 0);
+        g_fail_store_at = 0;
+        CHECK(same(refreshed, snap(path)));
+        CHECK(count_entries(dir) == 1);
+    }
+    g_fail_read_at = 2;
+    CHECK(capture([&] { return op_set(uid, kHost, key32("read-error")); }, &out, &err) != 0);
+    CHECK(g_fail_read_at == 0 && same(refreshed, snap(path)) && count_entries(dir) == 1);
+    g_fail_rename = true;
+    CHECK(capture([&] { return op_set(uid, kHost, key32("rename-error")); }, &out, &err) != 0);
+    CHECK(!g_fail_rename && same(refreshed, snap(path)) && count_entries(dir) == 1);
+}
+
+static void revalidate_after_lock() {
+    new_case("mode-change");
+    uid_t uid = geteuid();
+    const std::string path = cache_path(uid);
+    CHECK(op_set(uid, kHost, key32("original")) == 0);
+    Snap original = snap(path);
+    for (bool clear : {false, true}) {
+        std::string out, err;
+        g_change_mode_on_lock = true;
+        CHECK(capture([&] {
+            return clear ? op_clear(uid, kHost) : op_set(uid, kHost, key32("replacement"));
+        }, &out, &err) != 0);
+        CHECK(!g_change_mode_on_lock && err.find("refusing") != std::string::npos);
+        CHECK(chmod(path.c_str(), 0600) == 0 && same(original, snap(path)));
+    }
+}
+
+static void long_cache_name() {
+    const std::string dir = new_case("long-cache-name");
+    const std::string path = dir + "/" + std::string(245, 'c');
+    const std::string config = dir + "/config.yaml";
+    CHECK(write_file(config, "KRB5_CC_NAME: " + path + "\n", 0600));
+    const char* saved = g_config_path;
+    g_config_path = config.c_str();
+    CHECK(op_set(geteuid(), kHost, key32("first")) == 0);
+    Snap first = snap(path);
+    CHECK(op_set(geteuid(), kHost, key32("second")) == 0);
+    Snap second = snap(path);
+    CHECK(trusted(second, geteuid()) && first.ino != second.ino && second.size == first.size);
+    CHECK(count(second.data, key32("second")) > 0 && count_entries(dir) == 2);
+    g_config_path = saved;
+}
+
+static void writer_timeout() {
+    new_case("writer-timeout");
+    uid_t uid = geteuid();
+    const std::string path = cache_path(uid);
+    CHECK(op_set(uid, kHost, key32("original")) == 0);
+    Snap original = snap(path);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+    std::string out, err;
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(capture([&] { return op_set(uid, kHost, key32("blocked")); }, &out, &err) != 0);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed >= std::chrono::seconds(5) && elapsed < std::chrono::seconds(10));
+    CHECK(err.find(strerror(ETIMEDOUT)) != std::string::npos);
+    CHECK(same(original, snap(path)));
+    CHECK(close(fd) == 0);
+    CHECK(op_set(uid, kHost, key32("unblocked")) == 0);
+}
+
+static void interrupted_refresh() {
+    const std::string dir = new_case("interrupted-refresh");
+    uid_t uid = geteuid();
+    const std::string path = cache_path(uid);
+    CHECK(op_set(uid, kHost, key32("original")) == 0);
+    Snap original = snap(path);
+    pid_t pid = fork();
+    if (pid == 0) {
+        g_exit_after_store = true;
+        _exit(op_set(uid, kHost, key32("aborted")));
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 73);
+    CHECK(same(original, snap(path)) && count_entries(dir) == 2);
+
+    const std::string stage = staging_directory(path, uid);
+    std::string out, err;
+    CHECK(chmod(stage.c_str(), 0500) == 0);
+    CHECK(capture([&] { return op_set(uid, kHost, key32("blocked")); }, &out, &err) != 0);
+    CHECK(same(original, snap(path)));
+    CHECK(chmod(stage.c_str(), 0700) == 0);
+
+    // A later retry must still find the abandoned file after the live inode
+    // changes, even without permission to list the cache's parent directory.
+    const std::string other = dir + "/recreated";
+    CHECK(write_cache_direct(other, kHost, key32("recreated")));
+    CHECK(rename(other.c_str(), path.c_str()) == 0 && snap(path).ino != original.ino);
+    CHECK(chmod(dir.c_str(), 0300) == 0);
+    CHECK(capture([&] { return op_set(uid, kHost, key32("recovered")); }, &out, &err) == 0);
+    CHECK(chmod(dir.c_str(), 01777) == 0);
+    CHECK(err.empty() && count_entries(dir) == 1);
+    CHECK(count(read_file(path), key32("recovered")) > 0);
+
+    Snap recovered = snap(path);
+    const std::string link = stage + "/" + path.substr(path.rfind('/') + 1);
+    CHECK(mkdir(stage.c_str(), 0700) == 0 && symlink(path.c_str(), link.c_str()) == 0);
+    CHECK(capture([&] { return op_set(uid, kHost, key32("blocked")); }, &out, &err) != 0);
+    CHECK(S_ISLNK(snap(link).mode) && same(recovered, snap(path)));
+    CHECK(unlink(link.c_str()) == 0 && write_file(stage + "/unrelated", "keep", 0600));
+    CHECK(capture([&] { return op_set(uid, kHost, key32("blocked")); }, &out, &err) != 0);
+    CHECK(read_file(stage + "/unrelated") == "keep" && same(recovered, snap(path)));
+}
+
+// A second set can finish between initial creation and the first writer's lock.
+static void populated_before_first_store() {
+    new_case("populated-before-first-store");
+    uid_t uid = geteuid();
+    g_after_initialize = [] {
+        g_after_initialize = nullptr;
+        CHECK(op_set(geteuid(), kHost, key32("sibling")) == 0);
+    };
+    CHECK(op_set(uid, kHost, key32("creator")) == 0);
+    CHECK(!g_after_initialize);
+    std::string out, err;
+    capture([&] { smb_list_credential(true, uid); return 0; }, &out, &err);
+    CHECK(count(out, kHost) == 1);
+    CHECK(count(read_file(cache_path(uid)), key32("creator")) > 0);
+}
+
+static void concurrent_refresh() {
+    std::string dir = new_case("concurrent-refresh");
+    uid_t uid = geteuid();
+    auto host = [](int i) { return "host" + std::to_string(i) + ".example"; };
+    CHECK(op_set(uid, kHost, key32("clear")) == 0);
+    for (int i = 1; i <= 8; ++i)
+        CHECK(op_set(uid, host(i), key32("old")) == 0);
+
+    std::vector<pid_t> children;
+    int start[2];
+    if (pipe(start) != 0) { CHECK(false); return; }
+    for (int i = 0; i <= 8; ++i) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(start[1]);
+            char byte;
+            if (read(start[0], &byte, 1) != 0) _exit(2);
+            close(start[0]);
+            if (i == 0) _exit(op_clear(uid, kHost));
+            _exit(op_set(uid, host(i), key32(std::to_string(i))));
+        }
+        CHECK(pid > 0);
+        if (pid > 0) children.push_back(pid);
+    }
+    close(start[0]);
+    close(start[1]);
+    for (pid_t pid : children) {
+        int status = 0;
+        CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    Snap all = snap(cache_path(uid));
+    std::string out, err;
+    capture([&] { smb_list_credential(true, uid); return 0; }, &out, &err);
+    CHECK(count(out, kHost) == 0);
+    for (int i = 1; i <= 8; ++i) {
+        CHECK(count(out, host(i)) == 1);
+        CHECK(count(all.data, key32(std::to_string(i))) > 0);
+    }
+    CHECK(count_entries(dir) == 1);
+}
+
 // check_ccache_file accepts only a regular file owned by the UID, mode exactly
 // 0600; it passes non-FILE cache types through.
 static void helper_matrix() {
@@ -912,6 +1182,13 @@ int main(int argc, char**) {
     create_race();
 #else
     helper_matrix();
+    bounded_refresh();
+    revalidate_after_lock();
+    long_cache_name();
+    writer_timeout();
+    interrupted_refresh();
+    populated_before_first_store();
+    concurrent_refresh();
     normal_flow(geteuid());
     refusal_matrix(geteuid(), geteuid());
     custom_cache_config(geteuid(), 0755);
