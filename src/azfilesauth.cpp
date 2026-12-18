@@ -451,11 +451,15 @@ static int lock_passwd(const std::string& passwd_path) {
     }
 }
 
-// Scans `passwd_path` for an entry whose uid field equals `uid` and counts the
-// entries carrying the synthetic name prefix. Returns 0 on success or -1 if the file is unreadable.
-static int scan_passwd(const std::string& passwd_path, uid_t uid, bool* exists, int* synthetic_count) {
+// Scans `passwd_path` for an entry whose uid field equals `uid`, notes whether
+// any entry already uses the synthetic name for `uid`, and counts the entries
+// carrying the synthetic name prefix. Returns 0 on success or -1 if the file is unreadable.
+static int scan_passwd(const std::string& passwd_path, uid_t uid, bool* exists, bool* name_in_use,
+                       int* synthetic_count) {
     *exists = false;
+    *name_in_use = false;
     *synthetic_count = 0;
+    const std::string name = SYNTHETIC_PASSWD_PREFIX + std::to_string(uid);
     std::ifstream pf(passwd_path);
     if (!pf.is_open()) {
         syslog(LOG_ERR, "ensure_passwd_entry: cannot read %s: %s", passwd_path.c_str(), strerror(errno));
@@ -469,6 +473,9 @@ static int scan_passwd(const std::string& passwd_path, uid_t uid, bool* exists, 
         // The uid is the 3rd colon-delimited field (index 2).
         size_t p1 = line.find(':');
         if (p1 == std::string::npos) continue;
+        if (line.compare(0, p1, name) == 0) {
+            *name_in_use = true;
+        }
         size_t p2 = line.find(':', p1 + 1);
         if (p2 == std::string::npos) continue;
         size_t p3 = line.find(':', p2 + 1);
@@ -491,7 +498,8 @@ static int scan_passwd(const std::string& passwd_path, uid_t uid, bool* exists, 
 
 // Ensures the passwd file has an entry for `uid`, adding an inert one (nologin
 // shell, non-existent home) if missing; any existing entry for the uid is
-// accepted. Returns 0 on success or -1 on error.
+// accepted, but a synthetic name already used by another uid is refused.
+// Returns 0 on success or -1 on error.
 static int ensure_passwd_entry(uid_t uid) {
     if (uid == 0) {
         return 0; // root always resolves via getpwuid(0)
@@ -501,8 +509,9 @@ static int ensure_passwd_entry(uid_t uid) {
     // Fast path: an already-provisioned uid (e.g. every ticket refresh) needs
     // only read access and never takes the host passwd lock.
     bool exists = false;
+    bool name_in_use = false;
     int synthetic_count = 0;
-    if (scan_passwd(passwd_path, uid, &exists, &synthetic_count) != 0) {
+    if (scan_passwd(passwd_path, uid, &exists, &name_in_use, &synthetic_count) != 0) {
         return -1;
     }
     if (exists) {
@@ -514,14 +523,19 @@ static int ensure_passwd_entry(uid_t uid) {
         return -1;
     }
     // Re-check under the lock: a concurrent caller may have added it.
-    if (scan_passwd(passwd_path, uid, &exists, &synthetic_count) != 0) {
+    if (scan_passwd(passwd_path, uid, &exists, &name_in_use, &synthetic_count) != 0) {
         close(lock_fd);
         return -1;
     }
 
     int result = 0;
     if (!exists) {
-        if (synthetic_count >= MAX_SYNTHETIC_PASSWD_ENTRIES) {
+        if (name_in_use) {
+            // A duplicate name would make name lookups resolve to the other uid.
+            syslog(LOG_ERR, "ensure_passwd_entry: user %s%u already exists with another uid, refusing to add uid %u",
+                   SYNTHETIC_PASSWD_PREFIX, uid, uid);
+            result = -1;
+        } else if (synthetic_count >= MAX_SYNTHETIC_PASSWD_ENTRIES) {
             syslog(LOG_ERR, "ensure_passwd_entry: synthetic entry cap (%d) reached, refusing to add uid %u",
                    MAX_SYNTHETIC_PASSWD_ENTRIES, uid);
             result = -1;
@@ -535,17 +549,15 @@ static int ensure_passwd_entry(uid_t uid) {
                 // newline, prepend one so we never splice onto an existing line.
                 std::string prefix;
                 off_t end = lseek(fd, 0, SEEK_END);
-                if (end > 0) {
-                    char last = '\n';
-                    if (pread(fd, &last, 1, end - 1) != 1) {
-                        syslog(LOG_ERR, "ensure_passwd_entry: cannot read %s: %s", passwd_path.c_str(), strerror(errno));
-                        close(fd);
-                        close(lock_fd);
-                        return -1;
-                    }
-                    if (last != '\n') {
-                        prefix = "\n";
-                    }
+                char last = '\n';
+                if (end < 0 || (end > 0 && pread(fd, &last, 1, end - 1) != 1)) {
+                    syslog(LOG_ERR, "ensure_passwd_entry: cannot read %s: %s", passwd_path.c_str(), strerror(errno));
+                    close(fd);
+                    close(lock_fd);
+                    return -1;
+                }
+                if (last != '\n') {
+                    prefix = "\n";
                 }
                 std::ostringstream entry;
                 entry << prefix
@@ -563,6 +575,10 @@ static int ensure_passwd_entry(uid_t uid) {
                     result = -1;
                 } else {
                     syslog(LOG_INFO, "ensure_passwd_entry: added inert passwd entry for cruid %u", uid);
+                }
+                // Drop a partial or unsynced entry so passwd is left as it was.
+                if (result != 0 && ftruncate(fd, end) != 0) {
+                    syslog(LOG_ERR, "ensure_passwd_entry: cannot restore %s: %s", passwd_path.c_str(), strerror(errno));
                 }
                 close(fd);
             }
@@ -586,17 +602,29 @@ static std::string krb5_cc_fs_path(const std::string& cc_name) {
 // Hands a newly initialized per-identity cache to its cache uid with mode 0600.
 // cifs.upcall reads krb5cc_<cruid> as the cruid, and check_ccache_file requires
 // that owner on every later use, so a failure here is returned as an error.
+// Only the caller's own regular file is changed, through an fd opened without
+// following symlinks, so a link swapped in at the path is never followed.
 static int set_ccache_owner(const std::string& cc_name, uid_t uid) {
     std::string path = krb5_cc_fs_path(cc_name);
-    if (chown(path.c_str(), uid, static_cast<gid_t>(-1)) != 0) {
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        syslog(LOG_ERR, "Failed to open credential cache %s: %s", path.c_str(), strerror(errno));
+        return -1;
+    }
+    int rc = -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+        syslog(LOG_ERR, "Refusing to hand over credential cache %s: not a regular file owned by uid %d",
+               path.c_str(), geteuid());
+    } else if (fchown(fd, uid, static_cast<gid_t>(-1)) != 0) {
         syslog(LOG_ERR, "Failed to chown credential cache %s to uid %d: %s", path.c_str(), uid, strerror(errno));
-        return -1;
-    }
-    if (chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0) {
+    } else if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
         syslog(LOG_ERR, "Failed to chmod credential cache %s to 0600: %s", path.c_str(), strerror(errno));
-        return -1;
+    } else {
+        rc = 0;
     }
-    return 0;
+    close(fd);
+    return rc;
 }
 
 // A per-identity cache is handed to its cache uid right after initialization,
@@ -622,14 +650,34 @@ static int lock_ccache_dir(const std::string& cc_name) {
     std::string lock_path = path.substr(0, path.find_last_of('/')) + "/.azfilesauth.lock";
     int fd = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
     if (fd < 0) {
-        syslog(LOG_ERR, "Failed to open credential cache lock %s: %s", lock_path.c_str(), strerror(errno));
+        int error = errno;
+        syslog(LOG_ERR, "Failed to open credential cache lock %s: %s", lock_path.c_str(), strerror(error));
+        std::fprintf(stderr,
+                     "azfilesauth: failed to open credential cache lock %s: %s; "
+                     "remove it as root if stale, then retry\n",
+                     lock_path.c_str(), strerror(error));
         return -1;
     }
     // In a shared directory such as /tmp another user could pre-create the
     // lock and hold it; refuse rather than block behind it.
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
-        syslog(LOG_ERR, "Refusing credential cache lock %s not owned by uid %d", lock_path.c_str(), geteuid());
+    if (fstat(fd, &st) != 0) {
+        int error = errno;
+        syslog(LOG_ERR, "Failed to inspect credential cache lock %s: %s", lock_path.c_str(), strerror(error));
+        std::fprintf(stderr,
+                     "azfilesauth: failed to inspect credential cache lock %s: %s; "
+                     "remove it as root if stale, then retry\n",
+                     lock_path.c_str(), strerror(error));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        syslog(LOG_ERR, "Refusing credential cache lock %s not a regular file owned by uid %d",
+               lock_path.c_str(), geteuid());
+        std::fprintf(stderr,
+                     "azfilesauth: refusing credential cache lock %s: not a regular file owned by uid %d; "
+                     "remove it as root if stale, then retry\n",
+                     lock_path.c_str(), geteuid());
         close(fd);
         return -1;
     }
@@ -1486,6 +1534,12 @@ static bool cache_uid_usable(unsigned int cache_uid, uid_t user_uid) {
     return false;
 }
 
+// A mount's cruid identifies the configured USER_UID cache in the legacy
+// model, so an explicit cache uid equal to USER_UID is another spelling of 0.
+static unsigned int normalize_cache_uid(unsigned int cache_uid, uid_t user_uid) {
+    return static_cast<uid_t>(cache_uid) == user_uid ? 0 : cache_uid;
+}
+
 int extern_smb_set_credential_oauth_token(char* file_endpoint_uri,
                         char* oauth_token,
                         unsigned int* credential_expires_in_seconds)
@@ -1515,6 +1569,7 @@ int extern_smb_set_credential_oauth_token_for_uid(char* file_endpoint_uri,
     }
 
     uid_t user_uid = static_cast<uid_t>(std::stoi(user_uid_str));
+    cache_uid = normalize_cache_uid(cache_uid, user_uid);
     // Runs as USER_UID; the cache belongs to cache_uid (0 = legacy USER_UID cache).
     uid_t cache_target_uid = (cache_uid != 0) ? static_cast<uid_t>(cache_uid) : user_uid;
     if (!cache_uid_usable(cache_uid, user_uid)) {
@@ -1593,6 +1648,7 @@ int extern_smb_list_credential_for_uid(bool is_json, unsigned int cache_uid) {
     }
 
     uid_t user_uid = static_cast<uid_t>(std::stoi(user_uid_str));
+    cache_uid = normalize_cache_uid(cache_uid, user_uid);
     // Runs as USER_UID; lists cache_uid's cache (0 = legacy USER_UID cache).
     uid_t cache_target_uid = (cache_uid != 0) ? static_cast<uid_t>(cache_uid) : user_uid;
     if (!cache_uid_usable(cache_uid, user_uid)) {

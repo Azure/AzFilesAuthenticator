@@ -842,6 +842,53 @@ class TestGetMountOptions(unittest.TestCase):
         self.assertNotIn(("myaccount.privatelink.file.core.windows.net", 2000123), id_map)
         self.assertEqual(id_map[("myaccount.file.core.windows.net", 2000123)], "my-client-id")
 
+    @mock.patch("subprocess.run")
+    def test_root_username_on_per_identity_cache_is_skipped(self, mock_run):
+        # On a per-identity cache, username=root is only mount.cifs's default
+        # (workload identity, OAuth), not the system-assigned identity.
+        mount_output = (
+            "//wi.file.core.windows.net/share on /mnt/wi type cifs "
+            "(rw,sec=krb5,username=root,cruid=2000123,uid=0)\n"
+            "//sys.file.core.windows.net/share on /mnt/sys type cifs "
+            "(rw,sec=krb5,username=root,uid=0)\n"
+        )
+        mock_run.return_value = mock.MagicMock(stdout=mount_output.encode("utf-8"), stderr=b"")
+
+        self.assertEqual(self.mod.get_mount_options(), {("sys.file.core.windows.net", 0): "root"})
+
+    @mock.patch("subprocess.run")
+    def test_user_uid_cruid_is_legacy_cache(self, mock_run):
+        # With a non-root USER_UID, legacy mounts carry cruid=USER_UID but use
+        # the legacy cache (cache uid 0).
+        self.mod.USER_UID = 1000
+        mount_output = (
+            "//one.file.core.windows.net/share on /mnt/one type cifs "
+            "(rw,sec=krb5,username=my-client-id,cruid=1000,uid=1000)\n"
+            "//two.file.core.windows.net/share on /mnt/two type cifs "
+            "(rw,sec=krb5,username=root,cruid=1000,uid=1000)\n"
+        )
+        mock_run.return_value = mock.MagicMock(stdout=mount_output.encode("utf-8"), stderr=b"")
+
+        self.assertEqual(self.mod.get_mount_options(), {
+            ("one.file.core.windows.net", 0): "my-client-id",
+            ("two.file.core.windows.net", 0): "root",
+        })
+
+    @mock.patch("subprocess.run")
+    def test_option_like_text_outside_mount_options_is_ignored(self, mock_run):
+        mount_output = (
+            "//actual.file.core.windows.net/share/cruid=7/username=fake on "
+            "/mnt/cruid=8/username=faker type cifs "
+            "(rw,sec=krb5,username=real-client-id,cruid=2000123,uid=0)\n"
+            "//skip.file.core.windows.net/share/sec=krb5 on /mnt/skip type cifs "
+            "(rw,sec=ntlmssp,username=other-client-id,cruid=2000456,uid=0)\n"
+        )
+        mock_run.return_value = mock.MagicMock(stdout=mount_output.encode("utf-8"), stderr=b"")
+
+        self.assertEqual(self.mod.get_mount_options(), {
+            ("actual.file.core.windows.net", 2000123): "real-client-id",
+        })
+
 
 # ===================================================================
 # Test: azfilesrefresh.py.in — refresh_ticket dispatch
@@ -896,6 +943,25 @@ class TestRefreshTicket(unittest.TestCase):
 
         # Should call get_oauth_token with the client_id
         self.mod._fake_azfilesauth.get_oauth_token.assert_called_once_with("my-client-id")
+
+    @mock.patch("subprocess.run")
+    def test_shutdown_during_refresh_is_not_swallowed(self, mock_run):
+        mount_output = (
+            "//account.file.core.windows.net/share on /mnt type cifs "
+            "(rw,sec=krb5,username=my-client-id,uid=0)\n"
+        )
+        mock_run.return_value = mock.MagicMock(stdout=mount_output.encode("utf-8"), stderr=b"")
+        ticket = {"server": "cifs/account.file.core.windows.net@REALM"}
+        set_oauth = self.mod._fake_azfilesauth.azfiles_set_oauth
+
+        # A native failure exits and is logged without stopping the daemon...
+        set_oauth.side_effect = SystemExit(1)
+        self.mod.refresh_ticket(ticket)
+
+        # ...but a shutdown signal arriving during the refresh still exits.
+        set_oauth.side_effect = lambda *a, **kw: self.mod.handle_shutdown(signal.SIGTERM, None)
+        with self.assertRaises(SystemExit):
+            self.mod.refresh_ticket(ticket)
 
 
 # ===================================================================
@@ -1051,7 +1117,7 @@ class TestStartDaemon(unittest.TestCase):
         with mock.patch.object(self.mod, "get_tickets", return_value=tickets), \
              mock.patch.object(self.mod, "get_cache_uids", return_value={0}), \
              mock.patch.object(self.mod, "refresh_ticket") as mock_refresh, \
-             mock.patch.object(self.mod, "init_new_user"), \
+             mock.patch.object(self.mod, "init_new_user", return_value="0"), \
              mock.patch("time.sleep", side_effect=_stop_loop):
             self.mod.RUNNING = True
             self.mod.start_daemon()

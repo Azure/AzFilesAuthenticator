@@ -286,6 +286,7 @@ The `azfilesrefresh` daemon is a background service that automatically monitors 
 - **Managed Identity Support:** Automatically detects if a mount was created using a Managed Identity (System or User Assigned) and refreshes the token accordingly.
     - **System Assigned Managed Identity:** If the mount was created using the system-assigned identity, the daemon will automatically fetch a new token from IMDS and update the Kerberos ticket.
     - **User Assigned Managed Identity:** If the mount was created using a user-assigned identity (via `--imds-client-id`), the daemon will use the associated Client ID to fetch the correct token and update the ticket.
+    - **Per-identity caches:** On a `--cache-uid` cache, only mounts whose `username=` is a user-assigned identity's client ID are renewed. `username=root` mounts there (workload identity, OAuth token, or system-assigned identity) must be renewed by the caller that set the credential.
 - **Systemd Integration:** Runs as a standard system service.
 
 ### Installation & Usage
@@ -385,13 +386,18 @@ Recognized `KEY: value` entries in `/etc/azfilesauth/config.yaml` (unrecognized
 lines, including comments, are ignored):
 
 - **`KRB5_CC_NAME`** — Kerberos credential cache name, used as-is. With a
-  non-zero `--cache-uid`, `krb5cc_<cache-uid>` in the same directory is used
-  instead (requires an absolute `FILE` path). Defaults to
-  `FILE:/tmp/krb5cc_<uid>`.
+  non-zero `--cache-uid` different from `USER_UID`,
+  `krb5cc_<cache-uid>` in the same directory is used instead (requires an
+  absolute `FILE` path). A `--cache-uid` equal to `USER_UID` is the legacy
+  configured cache, as is cache uid 0. Defaults to
+  `FILE:/tmp/krb5cc_<uid>`. Per-identity sets also create
+  `.azfilesauth.lock` in this directory; use a directory that untrusted local
+  users cannot populate.
 - **`USER_UID`** — uid the library runs as. Auto-populated (`azfilesuser`) on
   first run. A `--cache-uid` other than `USER_UID` requires `USER_UID: 0`.
-- **`PASSWD_FILE`** — passwd file that gets an inert entry for each non-zero
-  `--cache-uid` without one, so `cifs.upcall` can resolve the uid. Defaults to
+- **`PASSWD_FILE`** — passwd file that gets an inert `azfiles<cache-uid>` entry
+  for each non-zero `--cache-uid` without one, so `cifs.upcall` can resolve the
+  uid; `set` fails if another uid already has that name. Defaults to
   `/etc/passwd`; in a container, point it at the host's passwd (e.g.
   `/host/etc/passwd`).
 
@@ -468,6 +474,11 @@ sudo mount -t cifs //<storage>.file.core.windows.net/<share> /mnt/smb \
     *   Check it: `ls -ld /tmp/krb5cc_<USER_UID>`.
     *   Remove it: `sudo rm -f /tmp/krb5cc_<USER_UID>`, then run `set` again.
     *   If the error persists, check that nothing else on the system is writing to this path.
+
+#### 6. "failed to open credential cache lock …"
+*   **Symptom:** A per-identity `set` or ticket refresh fails on `.azfilesauth.lock`.
+*   **Cause:** The shared lock path already exists as an unexpected file type or is owned by another uid.
+*   **Solution:** Inspect it, remove it as root if stale, then retry. For the next deployment, prefer a cache directory that untrusted local users cannot populate.
 
 ## Packaging
 

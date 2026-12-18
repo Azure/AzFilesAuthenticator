@@ -19,8 +19,10 @@ static const char* g_config_path = "/nonexistent/azfilesauth-selftest/config.yam
 
 #include <ftw.h>
 #include <grp.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <climits>
+#include <csignal>
 #include <cstdlib>
 #include <functional>
 #include <cstdarg>
@@ -572,7 +574,7 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
         CHECK(mkdir(dir.c_str(), 0755) == 0);
     }
     CHECK(chmod(dir.c_str(), dir_mode) == 0);
-    std::string path = dir + "/krb5cc_" + std::to_string(uid);
+    std::string path = dir + "/legacy_cache";
     static std::string cfg;
     cfg = root + "/config.yaml";
     CHECK(write_file(cfg, "USER_UID: " + std::to_string(uid) + "\nKRB5_CC_NAME: " + path + "\n", 0600));
@@ -603,6 +605,9 @@ static void custom_cache_config(uid_t uid, mode_t dir_mode) {
     CHECK(geteuid() == uid);
     CHECK(out.find(kHost) != std::string::npos && out.find(host2) != std::string::npos);
     CHECK(capture([&] { return extern_smb_list_credential(true); }, &out, &err) == 0);
+    CHECK(geteuid() == uid);
+    CHECK(out.find(kHost) != std::string::npos && out.find(host2) != std::string::npos);
+    CHECK(capture([&] { return extern_smb_list_credential_for_uid(false, uid); }, &out, &err) == 0);
     CHECK(geteuid() == uid);
     CHECK(out.find(kHost) != std::string::npos && out.find(host2) != std::string::npos);
     CHECK(capture(clear, &out, &err) == 0);
@@ -651,7 +656,8 @@ static void per_identity_flow(uid_t uid) {
     CHECK(trusted(first, uid) && count(first.data, k1) >= 1);
     CHECK(capture([&] { return op_set_pi(uid, host2, k2); }, &out, &err) == 0);
     Snap second = snap(path);
-    CHECK(trusted(second, uid) && second.ino == first.ino && count(second.data, k2) >= 1);
+    CHECK(trusted(second, uid) && second.ino == first.ino && count(second.data, k1) >= 1 &&
+          count(second.data, k2) >= 1);
     CHECK(capture([&] { return op_clear_pi(uid, kHost); }, &out, &err) == 0);
     CHECK(err.find("refusing") == std::string::npos);
     CHECK(trusted(snap(path), uid));
@@ -724,8 +730,38 @@ static void per_identity_failure_cleanup() {
     CHECK(!snap(path).exists);
 }
 
+// set_ccache_owner changes only the caller's own regular file: a symlink or a
+// hard link put at the cache path is refused and its target left unchanged.
+static void ccache_owner_handoff() {
+    std::string dir = new_case("owner-handoff");
+    std::string target = dir + "/target", path = dir + "/krb5cc_handoff";
+    CHECK(write_file(target, "target", 0644));
+    Snap before = snap(target);
+    CHECK(symlink(target.c_str(), path.c_str()) == 0);
+    CHECK(set_ccache_owner("FILE:" + path, geteuid()) == -1);
+    CHECK(unlink(path.c_str()) == 0 && link(target.c_str(), path.c_str()) == 0);
+    CHECK(set_ccache_owner("FILE:" + path, geteuid()) == -1);
+    CHECK(unlink(path.c_str()) == 0);
+    CHECK(same(before, snap(target)));
+    CHECK(write_file(path, "", 0644) && set_ccache_owner("FILE:" + path, geteuid()) == 0);
+    CHECK(trusted(snap(path), geteuid()));
+}
+
+static void ccache_lock_refusal_hint() {
+    std::string dir = new_case("lock-hint");
+    std::string target = dir + "/target", cache = dir + "/krb5cc_handoff";
+    std::string lock = dir + "/.azfilesauth.lock", out, err;
+    CHECK(write_file(target, "target", 0600));
+    CHECK(symlink(target.c_str(), lock.c_str()) == 0);
+    CHECK(capture([&] { return lock_ccache_dir("FILE:" + cache); }, &out, &err) == -1);
+    CHECK(err.find("failed to open credential cache lock " + lock) != std::string::npos);
+    CHECK(err.find("remove it as root if stale, then retry") != std::string::npos);
+    CHECK(read_file(target) == "target");
+}
+
 // ensure_passwd_entry adds one inert, newline-safe entry per uid, accepts an
-// existing uid, skips root, and never creates a missing passwd file.
+// existing uid, refuses a name another uid holds, leaves the file unchanged
+// when an append fails, skips root, and never creates a missing passwd file.
 static void passwd_provisioning() {
     std::string dir = new_case("passwd");
     std::string pw = dir + "/passwd";
@@ -743,6 +779,28 @@ static void passwd_provisioning() {
     CHECK(count(data, "azfiles4000123:") == 1);
     CHECK(data.find(":/nonexistent:/usr/sbin/nologin\n") != std::string::npos);
     CHECK(data.back() == '\n');
+
+    // A synthetic name already held by another uid is refused.
+    std::string held = data + "azfiles4000126:x:4000300:4000300::/home/x:/bin/sh\n";
+    CHECK(write_file(pw, held, 0644));
+    CHECK(ensure_passwd_entry(4000126) == -1);
+    CHECK(read_file(pw) == held);
+
+    // A failed append is undone, so a retry adds one whole entry rather than
+    // accepting the partial one. The size cap cuts the write after the uid.
+    std::string before = read_file(pw);
+    struct rlimit fsize, cap;
+    CHECK(getrlimit(RLIMIT_FSIZE, &fsize) == 0);
+    cap = fsize;
+    cap.rlim_cur = before.size() + 30;
+    void (*xfsz)(int) = signal(SIGXFSZ, SIG_IGN);
+    int rc = setrlimit(RLIMIT_FSIZE, &cap) == 0 ? ensure_passwd_entry(4000127) : 0;
+    CHECK(setrlimit(RLIMIT_FSIZE, &fsize) == 0);
+    signal(SIGXFSZ, xfsz);
+    CHECK(rc == -1 && read_file(pw) == before);
+    CHECK(ensure_passwd_entry(4000127) == 0);
+    data = read_file(pw);
+    CHECK(data.compare(0, before.size(), before) == 0 && count(data, "azfiles4000127:x:4000127:4000127:") == 1);
 
     // An already-present uid is answered from a read-only scan without taking
     // the passwd lock (ticket refreshers may not be able to write /etc).
@@ -1147,8 +1205,11 @@ int main(int argc, char**) {
     custom_cache_config(geteuid(), 0755);
     custom_cache_config(geteuid(), 0700);
     ccache_name_resolution();
-    per_identity_flow(geteuid());
+    // Per-identity caches never belong to uid 0; as root, the root runner covers this.
+    if (geteuid() != 0) per_identity_flow(geteuid());
     per_identity_failure_cleanup();
+    ccache_owner_handoff();
+    ccache_lock_refusal_hint();
     passwd_provisioning();
     per_identity_requires_root_user_uid();
 #endif
